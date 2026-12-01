@@ -31,8 +31,15 @@ jobs:
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
         run: |
-          ssh -i ~/.ssh/deploy_key \
-              -o IdentitiesOnly=yes \
-              -o StrictHostKeyChecking=yes \
-              -o ConnectTimeout=20 \
-              "root@$DEPLOY_HOST" budget-deploy
+          # The connection to the droplet sometimes times out before it reaches sshd (the server shows no drops),
+          # so retry the connection itself. ssh exits 255 only for its own errors; a failed deploy exits with the
+          # deploy script's code and is never retried. (Same loop as dibberlab-infra templates/deploy.yml.)
+          for try in 1 2 3 4; do
+            rc=0
+            ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 \
+                "root@$DEPLOY_HOST" budget-deploy || rc=$?
+            [ "$rc" -ne 255 ] && exit "$rc"
+            echo "::warning::could not reach the droplet (try $try of 4)"
+            [ "$try" -lt 4 ] && sleep $((try * 20))
+          done
+          exit 255
