@@ -10,6 +10,8 @@
              box-shadow: 0 0 0 1px var(--line); color: var(--muted); white-space: nowrap; }
   .pills a:hover { color: var(--ink); }
   .pills a.on { background: var(--accent); color: var(--accent-ink); box-shadow: none; font-weight: 600; }
+  tr.hid td { opacity: .45; }
+  .hbtn { font-size: 12px; padding: 2px 8px; border: 1px solid var(--line, #ccc); background: none; border-radius: 6px; cursor: pointer; }
   tr.mh td { background: var(--bg) !important; font-size: 12px; font-weight: 650; color: var(--muted); text-transform: uppercase;
              letter-spacing: .06em; padding: 10px 12px 6px; }
   .sub { font-size: 13px; color: var(--muted); margin: 0 0 14px; max-width: 70ch; }
@@ -72,6 +74,7 @@
 </div>
 <p class="sub">Change a transaction's category with its dropdown; it saves right away. Click a date to change it, for example to count a bill that cleared early in the month it's for. To file every transaction from a payee at once (and future ones), use <a href="{{ url_for('v2.manage') }}">Manage → Payees</a>.</p>
 
+<p class="sub"><a href="{{ url_for('v2.transactions', range=range, hidden=(None if show_hidden else 1)) }}">{{ 'Hide hidden transactions' if show_hidden else 'Show hidden transactions' }}</a></p>
 <div class="tools">
   <input type="search" id="q" placeholder="Search payee, memo or amount" aria-label="Search transactions">
   <select id="fcat" aria-label="Filter by category">
@@ -85,12 +88,12 @@
 <div class="list">
   {% if rows %}
   <table>
-    <thead><tr><th>Date</th><th>Payee</th><th class="r">Amount</th><th>Category</th></tr></thead>
+    <thead><tr><th>Date</th><th>Payee</th><th class="r">Amount</th><th>Category</th><th></th></tr></thead>
     <tbody id="rows">
       {% for r in rows %}{% set t = r.t %}{% set mk = t.date.strftime('%Y-%m') %}
       {% if loop.first or mk != loop.previtem.t.date.strftime('%Y-%m') %}<tr class="mh" data-month="{{ mk }}"><td colspan="4">{{ t.date.strftime('%B %Y') }}</td></tr>{% endif %}
       {% set dfmt = '%b %-d' if t.date.year == this_year else '%b %-d, %Y' %}
-      <tr class="tx" data-id="{{ t.id }}" data-cid="{{ t.category_id or '' }}" data-amount="{{ t.amount }}"
+      <tr class="tx{{ ' hid' if t.hidden else '' }}" data-id="{{ t.id }}" data-cid="{{ t.category_id or '' }}" data-amount="{{ t.amount }}"
           data-search="{{ (t.payee ~ ' ' ~ (t.memo or '') ~ ' ' ~ '%.2f'|format((t.amount|abs) / 100))|lower }}">
         <td class="date">{% if r.kind == 'transfer' %}{{ t.date.strftime(dfmt) }}{% else %}<button type="button" class="dbtn" data-date="{{ t.date.isoformat() }}" title="Change date">{{ t.date.strftime(dfmt) }}</button>{% endif %}{% if t.date_manual %}<span class="manual" title="Date set by hand. The bank says {{ t.bank_date.strftime('%b %-d, %Y') if t.bank_date else 'something else' }}.">set by hand</span>{% endif %}{% if t.source == 'plaid' and not t.cleared %}<span class="pend" title="Not posted by the bank yet; the amount can still change">pending</span>{% endif %}</td>
         <td class="pay"><div class="payee">{{ t.payee or '(no payee)' }}</div>{% if t.memo %}<div class="memo">{{ t.memo }}</div>{% endif %}</td>
@@ -106,6 +109,7 @@
           </select>
           {% endif %}
         </td>
+        <td><button type="button" class="hbtn" data-hidden="{{ '1' if t.hidden else '0' }}">{{ 'Show' if t.hidden else 'Hide' }}</button></td>
       </tr>
       {% endfor %}
     </tbody>
@@ -177,6 +181,17 @@
     input.addEventListener('keydown', e => { if (e.key === 'Enter') finish(true); if (e.key === 'Escape') finish(false); });
     input.addEventListener('change', () => { if (document.activeElement !== input) finish(true); });
     input.addEventListener('blur', () => finish(true));
+  }));
+
+  // ---- hide / show: applies everywhere (totals, reports, balances), so reload ----
+  document.querySelectorAll('.hbtn').forEach(btn => btn.addEventListener('click', async () => {
+    const tr = btn.closest('tr');
+    btn.disabled = true;
+    try {
+      await postJSON(`{{ url_for('v2.transaction_hide', tid=0) }}`.replace('/0/', '/' + tr.dataset.id + '/'),
+                     {hidden: btn.dataset.hidden !== '1'});
+      location.reload();
+    } catch (e) { btn.disabled = false; alert('Could not update: ' + e.message); }
   }));
 
   // ---- category pickers: each row only carries its current category until

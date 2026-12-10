@@ -992,14 +992,17 @@ def transactions():
     if rng not in TXN_RANGES:
         rng = "all"
     start, end = _txn_range(rng, today)
-    q = Transaction.query.filter(Transaction.parent_id.is_(None))
+    show_hidden = request.args.get("hidden") == "1"
+    q = (Transaction.query.execution_options(include_hidden=show_hidden)
+         .filter(Transaction.parent_id.is_(None)))
     if start:
         q = q.filter(Transaction.date >= start)
     if end:
         q = q.filter(Transaction.date < end)
     txns = q.order_by(Transaction.date.desc(), Transaction.id.desc()).all()
     cats = {c.id: c for c in Category.query}
-    split_parents = {t.parent_id for t in Transaction.query.filter(Transaction.parent_id.isnot(None))}
+    split_parents = {t.parent_id for t in Transaction.query.execution_options(include_hidden=True)
+                     .filter(Transaction.parent_id.isnot(None))}
     rows = []
     for t in txns:
         kind = "transfer" if t.transfer_id else ("split" if t.id in split_parents else "")
@@ -1007,7 +1010,8 @@ def transactions():
     return render_template("v2/transactions.html", rows=rows, range=rng, ranges=TXN_RANGES,
                            start=start.isoformat() if start else "", end=end.isoformat() if end else "",
                            this_year=today.year,
-                           category_groups=_category_options(), cat_names={c.id: c.name for c in cats.values()})
+                           category_groups=_category_options(), cat_names={c.id: c.name for c in cats.values()},
+                           show_hidden=show_hidden)
 
 
 TXN_RANGES = {"month": "This month", "last": "Last month", "30": "Last 30 days",
@@ -1028,11 +1032,33 @@ def _txn_range(rng: str, today: date) -> tuple[date | None, date | None]:
     return None, None
 
 
+@v2_bp.route("/transactions/<int:tid>/hide", methods=["POST"])
+@login_required
+def transaction_hide(tid):
+    """Body: {"hidden": bool}. Hides or shows a transaction everywhere (totals,
+    reports, balances). Transfer partners and split children move with it."""
+    t = db.session.get(Transaction, tid, execution_options={"include_hidden": True})
+    if not t:
+        abort(404)
+    hide = bool((request.get_json(silent=True) or {}).get("hidden"))
+    targets = [t]
+    if t.transfer_id:
+        targets = (Transaction.query.execution_options(include_hidden=True)
+                   .filter_by(transfer_id=t.transfer_id).all())
+    for x in targets:
+        x.hidden = hide
+        for child in (Transaction.query.execution_options(include_hidden=True)
+                      .filter_by(parent_id=x.id).all()):
+            child.hidden = hide
+    db.session.commit()
+    return jsonify({"ok": True, "id": t.id, "hidden": hide})
+
+
 @v2_bp.route("/transactions/<int:tid>/category", methods=["POST"])
 @login_required
 def transaction_category(tid):
     """Body: {"category_id": int|null}. Files one transaction under a category."""
-    t = db.session.get(Transaction, tid)
+    t = db.session.get(Transaction, tid, execution_options={"include_hidden": True})
     if not t:
         abort(404)
     if t.transfer_id or t.splits:
@@ -1055,7 +1081,7 @@ def transaction_edit(tid):
     """Body: {"payee": str?, "amount": int?}. Edits one transaction's payee
     and/or amount (signed cents, spending negative). Only this transaction
     changes, not other ones from the same payee."""
-    t = db.session.get(Transaction, tid)
+    t = db.session.get(Transaction, tid, execution_options={"include_hidden": True})
     if not t:
         abort(404)
     data = request.get_json(silent=True) or {}
@@ -1082,7 +1108,7 @@ def transaction_date(tid):
     November bill that cleared on Oct 31, so it counts in the month it's for.
     Bank sync won't overwrite it. Setting it back to the bank's date clears
     the flag."""
-    t = db.session.get(Transaction, tid)
+    t = db.session.get(Transaction, tid, execution_options={"include_hidden": True})
     if not t or t.parent_id:
         abort(404)
     try:
