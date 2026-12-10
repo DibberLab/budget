@@ -134,6 +134,9 @@ class Transaction(db.Model):
     payee = db.Column(db.String(200), default="")
     memo = db.Column(db.String(400), default="")
     cleared = db.Column(db.Boolean, nullable=False, default=False)
+    # Hidden transactions are left out of every read (lists, totals, reports,
+    # balances, Ask Claude). See _omit_hidden_transactions in app.py.
+    hidden = db.Column(db.Boolean, nullable=False, default=False, server_default="0")
 
     # For transfers: links the two halves together.
     transfer_id = db.Column(db.String(36))
