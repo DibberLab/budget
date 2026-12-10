@@ -267,6 +267,7 @@ def create_app():
         _migrate_split_column()
         _migrate_manual_date_columns()
         _migrate_category_everyday()
+        _migrate_hidden_column()
         _seed_default_categories()
 
     @app.before_request
@@ -325,6 +326,37 @@ def _configure(app: Flask):
         # CSRF: full session lifetime so background tabs don't expire mid-edit.
         WTF_CSRF_TIME_LIMIT=None,
     )
+
+
+def _migrate_hidden_column():
+    """Add transactions.hidden for existing DBs."""
+    from sqlalchemy import inspect as _sa_inspect, text as _text
+    insp = _sa_inspect(db.engine)
+    existing = {c["name"] for c in insp.get_columns("transactions")}
+    if "hidden" not in existing:
+        with db.engine.connect() as conn:
+            conn.execute(_text("ALTER TABLE transactions ADD COLUMN hidden BOOLEAN NOT NULL DEFAULT 0"))
+            conn.commit()
+
+
+from sqlalchemy import event as _sa_event
+from sqlalchemy.orm import Session as _SASession, with_loader_criteria as _with_loader_criteria
+
+
+@_sa_event.listens_for(_SASession, "do_orm_execute")
+def _omit_hidden_transactions(state):
+    """Leave hidden transactions out of every SELECT unless the query opts in with
+    execution_options(include_hidden=True). Totals, reports, balances and Ask Claude
+    all read through this, so one rule covers them."""
+    if state.is_select and not state.execution_options.get("include_hidden", False):
+        state.statement = state.statement.options(
+            _with_loader_criteria(Transaction, lambda cls: cls.hidden.is_(False),
+                                  include_aliases=True))
+
+
+def _txn_by_id(tid):
+    """Fetch one transaction by id, including hidden ones (for hide/show/edit)."""
+    return db.session.get(Transaction, tid, execution_options={"include_hidden": True})
 
 
 def _migrate_owner_columns():
@@ -867,8 +899,10 @@ def register_routes(app: Flask):
         account_id  = request.args.get("account_id", type=int)
         initial_cat_id = request.args.get("category_id", type=int)
         initial_payee  = request.args.get("payee", "").strip()
-        q = Transaction.query.filter(Transaction.parent_id.is_(None)).options(
-            joinedload(Transaction.splits))
+        show_hidden = request.args.get("hidden") == "1"
+        q = (Transaction.query.execution_options(include_hidden=show_hidden)
+             .filter(Transaction.parent_id.is_(None)).options(
+            joinedload(Transaction.splits)))
         if account_id:
             q = q.filter_by(account_id=account_id)
         txns = q.order_by(Transaction.date.desc(), Transaction.id.desc()).limit(500).all()
@@ -905,7 +939,8 @@ def register_routes(app: Flask):
                                cat_groups=cat_groups_by_id,
                                filter_account=account_id,
                                initial_cat_id=initial_cat_id,
-                               initial_payee=initial_payee)
+                               initial_payee=initial_payee,
+                               show_hidden=show_hidden)
 
     @app.route("/v1/transactions/new", methods=["GET", "POST"])
     @login_required
@@ -957,12 +992,33 @@ def register_routes(app: Flask):
                                accounts=accounts, categories=categories,
                                today=date.today().isoformat())
 
+    @app.route("/v1/transactions/<int:tid>/hide", methods=["POST"])
+    @login_required
+    def transaction_hide(tid):
+        t = _txn_by_id(tid) or abort(404)
+        hide = request.form.get("hide") == "1"
+        targets = [t]
+        if t.transfer_id:
+            # Hide or show both sides of a transfer together.
+            targets = (Transaction.query.execution_options(include_hidden=True)
+                       .filter_by(transfer_id=t.transfer_id).all())
+        for x in targets:
+            x.hidden = hide
+            for child in (Transaction.query.execution_options(include_hidden=True)
+                          .filter_by(parent_id=x.id).all()):
+                child.hidden = hide
+        db.session.commit()
+        flash("Hidden from budgets, reports and balances." if hide
+              else "Visible again.", "success")
+        return redirect(url_for("transactions_list",
+                                hidden=1 if request.form.get("show_hidden") == "1" else None))
+
     @app.route("/v1/transactions/<int:tid>/delete", methods=["POST"])
     @login_required
     def transaction_delete(tid):
-        t = db.session.get(Transaction, tid) or abort(404)
+        t = _txn_by_id(tid) or abort(404)
         if t.transfer_id:
-            partners = Transaction.query.filter_by(transfer_id=t.transfer_id).all()
+            partners = Transaction.query.execution_options(include_hidden=True).filter_by(transfer_id=t.transfer_id).all()
             for p in partners:
                 db.session.delete(p)
         else:
@@ -974,7 +1030,7 @@ def register_routes(app: Flask):
     @app.route("/v1/transactions/<int:tid>/categorize", methods=["POST"])
     @login_required
     def transaction_categorize(tid):
-        t = db.session.get(Transaction, tid) or abort(404)
+        t = _txn_by_id(tid) or abort(404)
         if t.splits:
             return jsonify({"ok": False, "error": "Unsplit this transaction before changing its category."}), 400
         cid = request.form.get("category_id") or None
@@ -985,7 +1041,7 @@ def register_routes(app: Flask):
     @app.route("/v1/transactions/<int:tid>/edit", methods=["POST"])
     @login_required
     def transaction_edit(tid):
-        t = db.session.get(Transaction, tid) or abort(404)
+        t = _txn_by_id(tid) or abort(404)
         field = request.form.get("field")
         value = request.form.get("value", "").strip()
         if t.splits and field in ("amount", "category_id"):
@@ -1031,7 +1087,7 @@ def register_routes(app: Flask):
     @login_required
     def transaction_split_info(tid):
         """Everything the split modal needs to render, for any transaction on any page."""
-        t = db.session.get(Transaction, tid) or abort(404)
+        t = _txn_by_id(tid) or abort(404)
         if t.parent_id is not None:
             return jsonify({"error": "This is already a split line-item and can't be split further."}), 400
         cats = (Category.query.filter_by(hidden=False)
@@ -1059,7 +1115,7 @@ def register_routes(app: Flask):
         so all the existing per-category aggregates just work. Re-posting
         replaces any prior splits wholesale.
         """
-        t = db.session.get(Transaction, tid) or abort(404)
+        t = _txn_by_id(tid) or abort(404)
         if t.parent_id is not None:
             return jsonify({"ok": False, "error": "This is already a split line-item and can't be split further."}), 400
         if t.transfer_id:
@@ -1104,7 +1160,7 @@ def register_routes(app: Flask):
     @app.route("/v1/transactions/<int:tid>/unsplit", methods=["POST"])
     @login_required
     def transaction_unsplit(tid):
-        t = db.session.get(Transaction, tid) or abort(404)
+        t = _txn_by_id(tid) or abort(404)
         for old in list(t.splits):
             db.session.delete(old)
         db.session.commit()
@@ -1129,6 +1185,7 @@ def register_routes(app: Flask):
                 return redirect(url_for("import_csv"))
 
             existing = {x[0] for x in db.session.query(Transaction.external_id)
+                        .execution_options(include_hidden=True)
                         .filter(Transaction.external_id.isnot(None)).all()}
             added = 0
             for r in rows:
@@ -1587,7 +1644,7 @@ def register_routes(app: Flask):
                 acct_local = account_map.get(t["account_id"])
                 if not acct_local:
                     continue
-                if Transaction.query.filter_by(external_id=t["transaction_id"]).first():
+                if Transaction.query.execution_options(include_hidden=True).filter_by(external_id=t["transaction_id"]).first():
                     continue
                 cents = -int(round(float(t["amount"]) * 100))
                 db.session.add(Transaction(
@@ -2293,7 +2350,7 @@ def register_routes(app: Flask):
         suggestion = AiCategorySuggestion.query.get_or_404(sid)
         if suggestion.status != "pending":
             return jsonify({"error": "already processed"}), 400
-        t = db.session.get(Transaction, suggestion.transaction_id)
+        t = _txn_by_id(suggestion.transaction_id)
         if not t:
             suggestion.status = "rejected"
             db.session.commit()

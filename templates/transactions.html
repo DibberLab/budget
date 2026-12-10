@@ -128,6 +128,9 @@
       <input type="date" class="form-control form-control-sm" id="custom-end" style="width:130px;">
     </div>
     <a class="btn btn-outline-secondary" href="{{ url_for('import_csv') }}">Import CSV</a>
+    <a class="btn {{ 'btn-secondary' if show_hidden else 'btn-outline-secondary' }}"
+       href="{{ url_for('transactions_list', hidden=(None if show_hidden else 1), account_id=(filter_account or None)) }}">
+      {{ 'Hide hidden' if show_hidden else 'Show hidden' }}</a>
     <a class="btn btn-primary" href="{{ url_for('transaction_new') }}">+ New</a>
   </div>
 </div>
@@ -296,6 +299,13 @@
         </td>
 
         <td class="text-end">
+          {% if t.hidden %}<span class="badge bg-secondary me-1">hidden</span>{% endif %}
+          <form method="post" action="{{ url_for('transaction_hide', tid=t.id) }}" class="d-inline">
+            {{ csrf() }}
+            <input type="hidden" name="hide" value="{{ '0' if t.hidden else '1' }}">
+            <input type="hidden" name="show_hidden" value="{{ '1' if show_hidden else '0' }}">
+            <button class="btn btn-sm btn-outline-secondary">{{ 'Show' if t.hidden else 'Hide' }}</button>
+          </form>
           <form method="post" action="{{ url_for('transaction_delete', tid=t.id) }}" onsubmit="return confirm('Delete this transaction?');">
             {{ csrf() }}
             <button class="btn btn-sm btn-outline-danger">×</button>
